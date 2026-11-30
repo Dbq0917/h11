@@ -123,15 +123,21 @@ def _body_framing(
         # they can't get into this function in the first place.
         assert event.status_code >= 200
 
-    # Step 2: check for Transfer-Encoding (T-E beats C-L):
+    # Step 2: check for Transfer-Encoding and Content-Length
     transfer_encodings = get_comma_header(event.headers, b"transfer-encoding")
+    content_lengths = get_comma_header(event.headers, b"content-length")
+    if transfer_encodings and content_lengths:
+        raise LocalProtocolError(
+            "Transfer-Encoding and Content-Length headers are not both allowed"
+        )
     if transfer_encodings:
         assert transfer_encodings == [b"chunked"]
         return ("chunked", ())
 
     # Step 3: check for Content-Length
-    content_lengths = get_comma_header(event.headers, b"content-length")
     if content_lengths:
+        if len(set(content_lengths)) != 1:
+            raise LocalProtocolError("conflicting Content-Length headers")
         return ("content-length", (int(content_lengths[0]),))
 
     # Step 4: no applicable headers; fallback/default depends on type
@@ -604,6 +610,16 @@ class Connection:
 
         headers = response.headers
         need_close = False
+        if get_comma_header(headers, b"transfer-encoding") and get_comma_header(
+            headers, b"content-length"
+        ):
+            headers = set_comma_header(headers, b"content-length", [])
+        response = Response(
+            status_code=response.status_code,
+            headers=headers,
+            http_version=response.http_version,
+            reason=response.reason,
+        )
 
         # HEAD requests need some special handling: they always act like they
         # have Content-Length: 0, and that's how _body_framing treats
@@ -622,13 +638,8 @@ class Connection:
             # If our peer is HTTP/1.0, we use no framing headers, and close the
             # connection afterwards.
             #
-            # Make sure to clear Content-Length (in principle user could have
-            # set both and then we ignored Content-Length b/c
-            # Transfer-Encoding overwrote it -- this would be naughty of them,
-            # but the HTTP spec says that if our peer does this then we have
-            # to fix it instead of erroring out, so we'll accord the user the
-            # same respect).
-            headers = set_comma_header(headers, b"content-length", [])
+            # Make sure to clear Content-Length when framing the response
+            # without a fixed-length body.
             if self.their_http_version is None or self.their_http_version < b"1.1":
                 # Either we never got a valid request and are sending back an
                 # error (their_http_version is None), so we assume the worst;

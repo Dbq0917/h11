@@ -554,6 +554,11 @@ On requests, this means:
 * ``Transfer-Encoding: chunked``: You're going to send a variable /
   not yet known number of bytes.
 
+* Multiple ``Content-Length`` values are accepted only when they are
+  identical. A request containing both ``Transfer-Encoding`` and
+  ``Content-Length``, or conflicting ``Content-Length`` values, raises
+  :exc:`RemoteProtocolError` before its body is read.
+
   Note 1: only HTTP/1.1 servers are required to support
   ``Transfer-Encoding: chunked``, and as a client you have to decide
   whether to send this header before you get to see what protocol
@@ -592,6 +597,10 @@ cases:
   and h11 will treat both cases identically: it will automatically
   pick the best option given the client's advertised HTTP protocol
   level.
+
+  When sending a response, h11 removes ``Content-Length`` if it appears
+  alongside ``Transfer-Encoding``; incoming requests with both headers
+  are still rejected.
 
   You need to watch out for this if you're using trailing headers
   (i.e., a non-empty ``headers`` attribute on :class:`EndOfMessage`),

@@ -11,6 +11,7 @@ from .._events import (
     Request,
     Response,
 )
+from .._headers import Headers
 from .._state import (
     CLIENT,
     CLOSED,
@@ -77,8 +78,13 @@ def test__body_framing() -> None:
         return Request(method="GET", target="/", headers=h)
 
     # Special cases where the headers are ignored:
-    for kwargs in [{}, {"cl": 100}, {"te": True}, {"cl": 100, "te": True}]:
-        kwargs = cast(Dict[str, Any], kwargs)
+    framing_cases: List[Dict[str, Any]] = [
+        {},
+        {"cl": 100},
+        {"te": True},
+        {"cl": 100, "te": True},
+    ]
+    for kwargs in framing_cases:
         for meth, r in [
             (b"HEAD", resp(**kwargs)),
             (b"GET", resp(status_code=204, **kwargs)),
@@ -87,8 +93,8 @@ def test__body_framing() -> None:
             assert _body_framing(meth, r) == ("content-length", (0,))
 
     # Transfer-encoding
-    for kwargs in [{"te": True}, {"cl": 100, "te": True}]:
-        kwargs = cast(Dict[str, Any], kwargs)
+    transfer_encoding_cases: List[Dict[str, Any]] = [{"te": True}]
+    for kwargs in transfer_encoding_cases:
         for meth, r in [(None, req(**kwargs)), (b"GET", resp(**kwargs))]:  # type: ignore
             assert _body_framing(meth, r) == ("chunked", ())
 
@@ -99,6 +105,108 @@ def test__body_framing() -> None:
     # No headers
     assert _body_framing(None, req()) == ("content-length", (0,))  # type: ignore
     assert _body_framing(b"GET", resp()) == ("http/1.0", ())
+
+
+def test__body_framing_rejects_conflicting_headers() -> None:
+    def raw_headers(items: List[Tuple[str, str]]) -> Headers:
+        full_items: List[Tuple[bytes, bytes, bytes]] = [
+            (name.encode(), name.encode(), value.encode()) for name, value in items
+        ]
+        return Headers(full_items)
+
+    request = Request(
+        method="POST",
+        target="/",
+        headers=raw_headers(
+            [
+                ("host", "example.com"),
+                ("content-length", "12"),
+                ("content-length", "148"),
+            ]
+        ),
+    )
+    with pytest.raises(LocalProtocolError, match="conflicting Content-Length"):
+        _body_framing(None, request)  # type: ignore
+
+    request = Request(
+        method="POST",
+        target="/",
+        headers=raw_headers(
+            [
+                ("host", "example.com"),
+                ("content-length", "12, 148"),
+            ]
+        ),
+    )
+    with pytest.raises(LocalProtocolError, match="conflicting Content-Length"):
+        _body_framing(None, request)  # type: ignore
+
+    request = Request(
+        method="POST",
+        target="/",
+        headers=raw_headers(
+            [
+                ("host", "example.com"),
+                ("transfer-encoding", "chunked"),
+                ("content-length", "12"),
+            ]
+        ),
+    )
+    with pytest.raises(
+        LocalProtocolError, match="Transfer-Encoding and Content-Length"
+    ):
+        _body_framing(None, request)  # type: ignore
+
+
+def test_receive_rejects_ambiguous_body_framing() -> None:
+    cases = [
+        (
+            b"POST / HTTP/1.1\r\n"
+            b"Host: example.com\r\n"
+            b"Content-Length: 12\r\n"
+            b"Content-Length: 148\r\n\r\n",
+            b"123456789012GET /smuggled HTTP/1.1\r\nHost: example.com\r\n\r\n",
+        ),
+        (
+            b"POST / HTTP/1.1\r\n"
+            b"Host: example.com\r\n"
+            b"Transfer-Encoding: chunked\r\n"
+            b"Content-Length: 12\r\n\r\n",
+            b"c\r\n123456789012\r\n0\r\n\r\n"
+            b"GET /smuggled HTTP/1.1\r\nHost: example.com\r\n\r\n",
+        ),
+    ]
+
+    for headers, body in cases:
+        data = headers + body
+        c = Connection(SERVER)
+        c.receive_data(data)
+
+        with pytest.raises(RemoteProtocolError):
+            c.next_event()
+
+        assert c.their_state is ERROR
+        assert c.trailing_data == (body, False)
+
+
+def test_receive_accepts_repeated_equal_content_length() -> None:
+    body = b"123456789012"
+    data_cases = [
+        b"Content-Length: 12\r\nContent-Length: 12\r\n",
+        b"Content-Length: 12, 12\r\n",
+    ]
+
+    for framing_headers in data_cases:
+        data = (
+            b"POST / HTTP/1.1\r\n"
+            b"Host: example.com\r\n" + framing_headers + b"\r\n" + body
+        )
+        c = Connection(SERVER)
+        c.receive_data(data)
+
+        assert type(c.next_event()) is Request
+        assert c.next_event() == Data(data=body)
+        assert type(c.next_event()) is EndOfMessage
 
 
 def test_Connection_basics_and_content_length() -> None:
@@ -299,8 +407,8 @@ def test_automatic_transfer_encoding_in_response() -> None:
     for user_headers in [
         [("Transfer-Encoding", "chunked")],
         [],
-        # In fact, this even works if Content-Length is set,
-        # because if both are set then Transfer-Encoding wins
+        # If both are set on a response, h11 removes Content-Length while
+        # preserving the requested transfer coding.
         [("Transfer-Encoding", "chunked"), ("Content-Length", "100")],
     ]:
         user_headers = cast(List[Tuple[str, str]], user_headers)
@@ -1072,7 +1180,7 @@ def test_HEAD_framing_headers() -> None:
             b"Connection: close\r\n\r\n"
         )
 
-        # Content-Length + Transfer-Encoding, TE wins
+        # Content-Length + Transfer-Encoding on a response
         c = setup(method, b"1.1")
         assert (
             c.send(
