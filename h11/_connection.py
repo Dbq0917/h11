@@ -77,16 +77,21 @@ DEFAULT_MAX_INCOMPLETE_EVENT_SIZE = 16 * 1024
 #   (and even this is a mess -- e.g. if you're implementing a proxy then
 #   sending Connection: keep-alive is forbidden).
 #
-# We simplify life by simply not supporting keep-alive with HTTP/1.0 peers. So
-# our rule is:
-# - If someone says Connection: close, we will close
-# - If someone uses HTTP/1.0, we will close.
+# We check each Request/Response message as it goes through, and the
+# connection stays reusable only while every message agrees to keep it open:
+# a single "Connection: close" (or a missing "Connection: keep-alive" from
+# an HTTP/1.0 peer) disables reuse for good. Each message only speaks for
+# the side that sent it -- we never infer keep-alive willingness that isn't
+# explicitly on the wire, because a proxy must not make promises on behalf
+# of its peer.
 def _keep_alive(event: Union[Request, Response]) -> bool:
     connection = get_comma_header(event.headers, b"connection")
     if b"close" in connection:
         return False
     if getattr(event, "http_version", b"1.1") < b"1.1":
-        return False
+        # HTTP/1.0 connections are only kept alive if this message
+        # explicitly asks for it.
+        return b"keep-alive" in connection
     return True
 
 
@@ -635,10 +640,9 @@ class Connection:
                 # or else we did get a valid HTTP/1.0 request, so we know that
                 # they don't understand chunked encoding.
                 headers = set_comma_header(headers, b"transfer-encoding", [])
-                # This is actually redundant ATM, since currently we
-                # unconditionally disable keep-alive when talking to HTTP/1.0
-                # peers. But let's be defensive just in case we add
-                # Connection: keep-alive support later:
+                # An HTTP/1.0 peer can't delimit a body of unknown length
+                # any way other than closing the connection, so keep-alive
+                # is impossible here no matter what the request asked for.
                 if self._request_method != b"HEAD":
                     need_close = True
             else:
@@ -650,6 +654,19 @@ class Connection:
             connection.discard(b"keep-alive")
             connection.add(b"close")
             headers = set_comma_header(headers, b"connection", sorted(connection))
+        elif self.their_http_version is not None and self.their_http_version < b"1.1":
+            # We're keeping the connection open for an HTTP/1.0 peer. This
+            # is only reachable if their request explicitly said
+            # "Connection: keep-alive" (otherwise keep-alive would already
+            # be disabled) and this response has a self-defined length
+            # (otherwise need_close would have been set above). HTTP/1.0
+            # keep-alive requires both sides to opt in explicitly, so say
+            # so on the wire -- but never override an explicit
+            # "Connection: close" from the user.
+            connection = set(get_comma_header(headers, b"connection"))
+            if b"close" not in connection:
+                connection.add(b"keep-alive")
+                headers = set_comma_header(headers, b"connection", sorted(connection))
 
         return Response(
             headers=headers,

@@ -48,6 +48,22 @@ def test__keep_alive() -> None:
     assert not _keep_alive(
         Request(method="GET", target="/", headers=[], http_version="1.0")
     )
+    assert _keep_alive(
+        Request(
+            method="GET",
+            target="/",
+            headers=[("Connection", "keep-alive")],
+            http_version="1.0",
+        )
+    )
+    assert not _keep_alive(
+        Request(
+            method="GET",
+            target="/",
+            headers=[("Connection", "keep-alive, close")],
+            http_version="1.0",
+        )
+    )
 
     assert _keep_alive(Response(status_code=200, headers=[]))
     assert not _keep_alive(Response(status_code=200, headers=[("Connection", "close")]))
@@ -55,6 +71,13 @@ def test__keep_alive() -> None:
         Response(status_code=200, headers=[("Connection", "a, b, cLOse, foo")])
     )
     assert not _keep_alive(Response(status_code=200, headers=[], http_version="1.0"))
+    assert _keep_alive(
+        Response(
+            status_code=200,
+            headers=[("Connection", "keep-alive")],
+            http_version="1.0",
+        )
+    )
 
 
 def test__body_framing() -> None:
@@ -517,6 +540,124 @@ def test_reuse_simple() -> None:
             EndOfMessage(),
         ],
     )
+
+
+def test_keep_alive_http10() -> None:
+    # HTTP/1.0 keep-alive: both sides must explicitly opt in with
+    # "Connection: keep-alive", and the response must have a self-defined
+    # length.
+
+    # Server side: a HTTP/1.0 request that asks for keep-alive, answered
+    # with a response that has a Content-Length, keeps the connection
+    # reusable -- and we say so on the wire.
+    c = Connection(SERVER)
+    receive_and_get(c, b"GET / HTTP/1.0\r\nConnection: keep-alive\r\n\r\n")
+    assert (
+        c.send(Response(status_code=200, headers=[("Content-Length", "5")]))
+        == b"HTTP/1.1 200 \r\nContent-Length: 5\r\nConnection: keep-alive\r\n\r\n"
+    )
+    c.send(Data(data=b"hello"))
+    c.send(EndOfMessage())
+    assert c.states == {CLIENT: DONE, SERVER: DONE}
+    c.start_next_cycle()
+    receive_and_get(c, b"GET /2 HTTP/1.0\r\nConnection: keep-alive\r\n\r\n")
+    assert c.their_state is DONE
+
+    # If the user explicitly sets Connection: close on the response, we
+    # respect that instead of forcing keep-alive.
+    c = Connection(SERVER)
+    receive_and_get(c, b"GET / HTTP/1.0\r\nConnection: keep-alive\r\n\r\n")
+    assert (
+        c.send(
+            Response(
+                status_code=200,
+                headers=[("Content-Length", "5"), ("Connection", "close")],
+            )
+        )
+        == b"HTTP/1.1 200 \r\nContent-Length: 5\r\nConnection: close\r\n\r\n"
+    )
+    c.send(Data(data=b"hello"))
+    c.send(EndOfMessage())
+    assert c.our_state is MUST_CLOSE
+
+    # A response with no self-defined length can't be delimited without
+    # closing, so keep-alive is impossible even if the request asked for it.
+    c = Connection(SERVER)
+    receive_and_get(c, b"GET / HTTP/1.0\r\nConnection: keep-alive\r\n\r\n")
+    assert (
+        c.send(Response(status_code=200, headers=[]))
+        == b"HTTP/1.1 200 \r\nConnection: close\r\n\r\n"
+    )
+    c.send(Data(data=b"hello"))
+    c.send(EndOfMessage())
+    assert c.our_state is MUST_CLOSE
+
+    # A HTTP/1.0 request that doesn't ask for keep-alive gets
+    # Connection: close, as before.
+    c = Connection(SERVER)
+    receive_and_get(c, b"GET / HTTP/1.0\r\n\r\n")
+    assert (
+        c.send(Response(status_code=200, headers=[("Content-Length", "5")]))
+        == b"HTTP/1.1 200 \r\nContent-Length: 5\r\nConnection: close\r\n\r\n"
+    )
+    c.send(Data(data=b"hello"))
+    c.send(EndOfMessage())
+    assert c.our_state is MUST_CLOSE
+
+    # Client side: we always send HTTP/1.1, but a HTTP/1.0 server may
+    # answer us. We only reuse the connection if the server's response
+    # explicitly opts in -- we never assume it on their behalf.
+    c = Connection(CLIENT)
+    c.send(Request(method="GET", target="/", headers=[("Host", "a")]))
+    receive_and_get(
+        c,
+        b"HTTP/1.0 200 OK\r\nConnection: keep-alive\r\nContent-Length: 5\r\n\r\nhello",
+    )
+    c.send(EndOfMessage())
+    assert c.states == {CLIENT: DONE, SERVER: DONE}
+    c.start_next_cycle()
+
+    c = Connection(CLIENT)
+    c.send(Request(method="GET", target="/", headers=[("Host", "a")]))
+    receive_and_get(c, b"HTTP/1.0 200 OK\r\nContent-Length: 5\r\n\r\nhello")
+    c.send(EndOfMessage())
+    assert c.states[SERVER] is MUST_CLOSE
+
+
+def test_pipelining_http10() -> None:
+    # Pipelined HTTP/1.0 requests over a keep-alive connection: bytes that
+    # arrive early stay in the receive buffer, and each cycle picks up
+    # exactly where the previous one left off.
+    c = Connection(SERVER)
+    c.receive_data(
+        b"GET /1 HTTP/1.0\r\nConnection: keep-alive\r\n\r\n"
+        b"GET /2 HTTP/1.0\r\nConnection: keep-alive\r\nContent-Length: 5\r\n\r\n"
+        b"12345"
+    )
+    assert get_all_events(c) == [
+        Request(
+            method="GET",
+            target="/1",
+            headers=[("Connection", "keep-alive")],
+            http_version="1.0",
+        ),
+        EndOfMessage(),
+    ]
+    assert c.next_event() is PAUSED
+    c.send(Response(status_code=200, headers=[("Content-Length", "0")]))
+    c.send(EndOfMessage())
+    c.start_next_cycle()
+    assert get_all_events(c) == [
+        Request(
+            method="GET",
+            target="/2",
+            headers=[("Connection", "keep-alive"), ("Content-Length", "5")],
+            http_version="1.0",
+        ),
+        Data(data=b"12345"),
+        EndOfMessage(),
+    ]
+    assert c.next_event() is NEED_DATA
 
 
 def test_pipelining() -> None:

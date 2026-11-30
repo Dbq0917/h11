@@ -19,19 +19,17 @@ seems to be that HTTP/1.1 pipelining was a nice try but unworkable in
 practice, and if you really need pipelining to work then instead of
 trying to fix HTTP/1.1 you should switch to HTTP/2.0.
 
-The HTTP/1.0 ``Connection: keep-alive`` pseudo-standard is currently
-not supported. (Note that this only affects h11 as a server, because
-h11 as a client always speaks HTTP/1.1.) Supporting this would be
-possible, but it's fragile and finicky and I'm suspicious that if we
-leave it out then no-one will notice or care. HTTP/1.1 is now almost
-old enough to vote in United States elections. I get that people
-sometimes write HTTP/1.0 clients because they don't want to deal with
-annoying stuff like chunked encoding, and I completely sympathize with
-that, but I'm guessing that you're not going to find too many people
-these days who care desperately about keep-alive *and at the same
-time* are too lazy to implement Transfer-Encoding: chunked. Still,
-this would be my bet as to the missing feature that people are most
-likely to eventually complain about...
+We support the HTTP/1.0 ``Connection: keep-alive`` pseudo-standard: a
+connection to a HTTP/1.0 peer is re-used only if both the request and
+the response explicitly carry ``Connection: keep-alive``, and the
+response has a self-defined length (i.e. a ``Content-Length`` -- a
+HTTP/1.0 peer has no other way to delimit a message besides closing
+the connection). When acting as a server, h11 automatically adds
+``Connection: keep-alive`` to its response when these conditions are
+met, and ``Connection: close`` otherwise. (Note that this mostly
+affects h11 as a server, because h11 as a client always speaks
+HTTP/1.1 -- though it will still honor an explicit
+``Connection: keep-alive`` from a HTTP/1.0 server.)
 
 Of the headers defined in RFC 7230, the ones h11 knows and has some
 special-case logic to care about are: ``Connection:``,

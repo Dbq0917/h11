@@ -616,12 +616,13 @@ connection is reusable, and when there are multiple requests and
 responses flowing through the same connection we need to be careful
 not to get confused about which request goes with which response.
 
-h11 considers a connection to be reusable if, and only if, both
-sides (a) speak HTTP/1.1 (HTTP/1.0 did have some complex and fragile
-support for keep-alive bolted on, but h11 currently doesn't support
-that -- possibly this will be added in the future), and (b) neither
+h11 considers a connection to be reusable if, and only if, neither
 side has explicitly disabled keep-alive by sending a ``Connection:
-close`` header.
+close`` header, and -- for HTTP/1.0 peers -- both sides have
+explicitly opted in by sending ``Connection: keep-alive`` and the
+response has a self-defined length (HTTP/1.0 has no chunked encoding,
+so without a ``Content-Length`` the only way to delimit the response
+is to close the connection).
 
 If you plan to make only a single request or response and then close
 the connection, you should manually set the ``Connection: close``
