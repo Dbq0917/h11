@@ -1,5 +1,15 @@
 import re
-from typing import AnyStr, cast, List, overload, Sequence, Tuple, TYPE_CHECKING, Union
+from typing import (
+    AnyStr,
+    cast,
+    Dict,
+    List,
+    overload,
+    Sequence,
+    Tuple,
+    TYPE_CHECKING,
+    Union,
+)
 
 from ._abnf import field_name, field_value
 from ._util import bytesify, LocalProtocolError, validate
@@ -72,6 +82,15 @@ CONTENT_LENGTH_MAX_DIGITS = 20  # allow up to 1 billion TB - 1
 _content_length_re = re.compile(rb"[0-9]+")
 _field_name_re = re.compile(field_name.encode("ascii"))
 _field_value_re = re.compile(field_value.encode("ascii"))
+
+# Header names are immutable tokens: whether a given byte string is a legal
+# name, and what its lower-cased form is, never changes. So we memoize the
+# (expensive) regex validation plus lower-casing here -- after a name has
+# been seen once, every later request carrying it (in any casing) only pays
+# for a dict lookup. Names that have never been seen are not in the dict and
+# still go through the full validation, so unusual or illegal names are
+# always caught, on the slow path, rather than being let through.
+_validated_header_names: Dict[bytes, bytes] = {}
 
 
 class Headers(Sequence[Tuple[bytes, bytes]]):
@@ -160,15 +179,33 @@ def normalize_and_validate(
         # because it always returns bytes and has already run these regexes
         # over the data:
         if not _parsed:
-            name = bytesify(name)
+            raw_name = bytesify(name)
             value = bytesify(value)
-            validate(_field_name_re, name, "Illegal header name {!r}", name)
-            validate(_field_value_re, value, "Illegal header value {!r}", value)
+            try:
+                name = _validated_header_names[raw_name]
+            except KeyError:
+                # Slow path: first time we see this exact byte string, so we
+                # can't assume anything about it -- validate it properly.
+                validate(
+                    _field_name_re,
+                    raw_name,
+                    "Illegal header name {!r}",
+                    raw_name,
+                )
+                name = raw_name.lower()
+                _validated_header_names[raw_name] = name
+            # Inline the value check: validate()'s groupdict() result is
+            # unused here, and the error message is constructed identically.
+            if _field_value_re.fullmatch(value) is None:
+                raise LocalProtocolError(
+                    "Illegal header value {!r}".format(value)
+                )
+        else:
+            raw_name = name
+            name = name.lower()
         assert isinstance(name, bytes)
         assert isinstance(value, bytes)
 
-        raw_name = name
-        name = name.lower()
         if name == b"content-length":
             lengths = {length.strip() for length in value.split(b",")}
             if len(lengths) != 1:
